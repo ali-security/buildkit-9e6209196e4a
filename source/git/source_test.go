@@ -543,6 +543,182 @@ func testSubdir(t *testing.T, keepGitDir bool) {
 	require.Equal(t, "abc\n", string(dt))
 }
 
+func TestSubdirTraversal(t *testing.T) {
+	testSubdirTraversal(t, false)
+}
+
+func TestSubdirTraversalKeepGitDir(t *testing.T) {
+	testSubdirTraversal(t, true)
+}
+
+// testSubdirTraversal checks that parent directory components in the subdir
+// are resolved against the repository root and can't leave the checkout.
+func testSubdirTraversal(t *testing.T, keepGitDir bool) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Depends on unimplemented containerd bind-mount support on Windows")
+	}
+
+	t.Parallel()
+
+	ctx := logProgressStreams(context.Background(), t)
+
+	gs := setupGitSource(t, t.TempDir())
+
+	repodir := t.TempDir()
+
+	runShell(t, repodir,
+		"git -c init.defaultBranch=master init",
+		"git config --local user.email test",
+		"git config --local user.name test",
+		"echo foo > abc",
+		"mkdir sub",
+		"echo abc > sub/bar",
+		"git add abc sub",
+		"git commit -m initial",
+	)
+
+	repoURL := serveGitRepo(t, repodir)
+
+	for _, subdir := range []string{"../sub", "../../../sub", "/sub", "sub/../../sub"} {
+		subdir := subdir
+		t.Run(subdir, func(t *testing.T) {
+			id := &GitIdentifier{Remote: repoURL, KeepGitDir: keepGitDir, Subdir: subdir}
+
+			g, err := gs.Resolve(ctx, id, nil, nil)
+			require.NoError(t, err)
+
+			_, _, _, done, err := g.CacheKey(ctx, nil, 0)
+			require.NoError(t, err)
+			require.True(t, done)
+
+			ref1, err := g.Snapshot(ctx, nil)
+			require.NoError(t, err)
+			defer ref1.Release(context.TODO())
+
+			mount, err := ref1.Mount(ctx, true, nil)
+			require.NoError(t, err)
+
+			lm := snapshot.LocalMounter(mount)
+			dir, err := lm.Mount()
+			require.NoError(t, err)
+			defer lm.Unmount()
+
+			fis, err := os.ReadDir(dir)
+			require.NoError(t, err)
+			require.Equal(t, 1, len(fis))
+
+			dt, err := os.ReadFile(filepath.Join(dir, "bar"))
+			require.NoError(t, err)
+			require.Equal(t, "abc\n", string(dt))
+		})
+	}
+}
+
+func TestSubdirSymlinkEscape(t *testing.T) {
+	testSubdirSymlinkEscape(t, false)
+}
+
+func TestSubdirSymlinkEscapeKeepGitDir(t *testing.T) {
+	testSubdirSymlinkEscape(t, true)
+}
+
+// testSubdirSymlinkEscape checks that a subdir that is, or goes through, a
+// symlink committed to the repository can't be used to pull files from
+// outside of the checkout into the snapshot.
+func testSubdirSymlinkEscape(t *testing.T, keepGitDir bool) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Depends on unimplemented containerd bind-mount support on Windows")
+	}
+
+	t.Parallel()
+
+	ctx := logProgressStreams(context.Background(), t)
+
+	gs := setupGitSource(t, t.TempDir())
+
+	outside := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(outside, "secret"), []byte("secret\n"), 0600))
+	require.NoError(t, os.MkdirAll(filepath.Join(outside, "nested"), 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(outside, "nested", "secret"), []byte("nested secret\n"), 0600))
+
+	repodir := t.TempDir()
+
+	runShell(t, repodir,
+		"git -c init.defaultBranch=master init",
+		"git config --local user.email test",
+		"git config --local user.name test",
+		"echo foo > abc",
+		"mkdir sub",
+		"echo abc > sub/bar",
+		"ln -s '"+outside+"' link",
+		"ln -s ../link sub/link",
+		"git add abc sub link",
+		"git commit -m initial",
+	)
+
+	repoURL := serveGitRepo(t, repodir)
+
+	for _, subdir := range []string{"link", "link/", "/link", "link/nested", "sub/link", "sub/link/nested", "abc"} {
+		subdir := subdir
+		t.Run(subdir, func(t *testing.T) {
+			id := &GitIdentifier{Remote: repoURL, KeepGitDir: keepGitDir, Subdir: subdir}
+
+			g, err := gs.Resolve(ctx, id, nil, nil)
+			require.NoError(t, err)
+
+			_, _, _, _, err = g.CacheKey(ctx, nil, 0)
+			require.NoError(t, err)
+
+			ref1, err := g.Snapshot(ctx, nil)
+			if ref1 != nil {
+				ref1.Release(context.TODO())
+			}
+			require.Error(t, err)
+			require.ErrorContains(t, err, "invalid subdir")
+
+			// files outside of the repository must not have been moved
+			dt, err := os.ReadFile(filepath.Join(outside, "secret"))
+			require.NoError(t, err)
+			require.Equal(t, "secret\n", string(dt))
+
+			dt, err = os.ReadFile(filepath.Join(outside, "nested", "secret"))
+			require.NoError(t, err)
+			require.Equal(t, "nested secret\n", string(dt))
+		})
+	}
+}
+
+func TestValidateDirsOnly(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	outside := t.TempDir()
+
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "a", "b"), 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "a", "file"), []byte("data"), 0600))
+	require.NoError(t, os.MkdirAll(filepath.Join(outside, "nested"), 0700))
+
+	for _, p := range []string{"", ".", "/", "a", "a/b", "/a/b", "a/b/", "a/./b"} {
+		require.NoError(t, validateDirsOnly(root, filepath.FromSlash(p)), "path %q", p)
+	}
+
+	for _, p := range []string{"a/file", "/a/file", "a/file/x", "missing", "a/missing", "../a", "a/../../a"} {
+		require.Error(t, validateDirsOnly(root, filepath.FromSlash(p)), "path %q", p)
+	}
+
+	if err := os.Symlink(outside, filepath.Join(root, "a", "link")); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("creating symlinks is not supported: %v", err)
+		}
+		require.NoError(t, err)
+	}
+	require.NoError(t, os.Symlink("b", filepath.Join(root, "a", "inlink")))
+
+	for _, p := range []string{"a/link", "/a/link", "a/link/", "a/link/nested", "a/inlink"} {
+		require.Error(t, validateDirsOnly(root, filepath.FromSlash(p)), "path %q", p)
+	}
+}
+
 func setupGitSource(t *testing.T, tmpdir string) source.Source {
 	snapshotter, err := native.NewSnapshotter(filepath.Join(tmpdir, "snapshots"))
 	require.NoError(t, err)
